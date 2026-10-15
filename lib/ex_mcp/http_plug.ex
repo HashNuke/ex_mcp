@@ -1055,7 +1055,10 @@ defmodule ExMCP.HttpPlug do
     {:ok, Map.put(opts, :handler_opts, resolved)}
   rescue
     exception ->
-      Logger.error("Failed to resolve MCP handler_opts: #{Exception.message(exception)}")
+      Logger.error("Failed to resolve MCP handler_opts",
+        reason_shape: LogSummary.describe(exception)
+      )
+
       {:error, :handler_opts_failed}
   end
 
@@ -1093,7 +1096,10 @@ defmodule ExMCP.HttpPlug do
     end
   rescue
     exception ->
-      Logger.error("Failed to resolve MRTR identity: #{Exception.message(exception)}")
+      Logger.error("Failed to resolve MRTR identity",
+        reason_shape: LogSummary.describe(exception)
+      )
+
       {:error, :invalid_mrtr_identity}
   end
 

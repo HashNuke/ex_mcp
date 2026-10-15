@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP handler timeout, error-result and option-callback diagnostics log safe error
+  classifications instead of request arguments, raw exception messages or stack traces.
+  Existing handler lifecycle, successful results and explicit protocol/tool error replies
+  keep their semantics. Application handlers still own their OTP crash-report privacy.
+
 ## [1.3.0] - 2026-09-05
 
 - ACP client handlers can receive the decoded JSON-RPC message for session updates and

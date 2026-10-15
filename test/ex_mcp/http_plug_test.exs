@@ -1759,6 +1759,27 @@ defmodule ExMCP.HttpPlugTest do
              }
     end
 
+    test "request-option callback exceptions cannot expose credentials in logs" do
+      secret = "private-handler-option-sentinel"
+
+      for option <- [:handler_opts, :principal_id] do
+        log =
+          capture_log(fn ->
+            options =
+              HttpPlug.init([
+                {:handler, TestServer},
+                {option, fn _conn -> raise "configuration callback failed: #{secret}" end}
+              ])
+
+            conn = initialize_session_conn(30) |> HttpPlug.call(options)
+            assert conn.status == 500
+            refute conn.resp_body =~ secret
+          end)
+
+        refute log =~ secret
+      end
+    end
+
     test "defaults missing handler_opts to empty options" do
       request = %{
         "jsonrpc" => "2.0",

@@ -9,7 +9,7 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
   # ExMCP.Server.ResultNormalizer, so both paths answer identically (audit M9).
 
   alias ExMCP.Error
-  alias ExMCP.Internal.JSONRPC
+  alias ExMCP.Internal.{JSONRPC, LogSummary}
   alias ExMCP.Protocol.{ErrorCodes, Initialize}
   alias ExMCP.Server.{Discover, Dispatch, MRTR, ResultNormalizer}
   alias ExMCP.Transport.HTTP.ToolHeaders
@@ -300,11 +300,11 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
     end
   rescue
     error ->
-      Logger.error("Custom method #{method}: #{Exception.format(:error, error, __STACKTRACE__)}")
+      log_failure("Custom method failed", "handler_crash", error)
       put_failure(conn, "Method failed", "handler_crash", id)
   catch
     :exit, reason ->
-      Logger.error("Custom method #{method}: handler exited: #{inspect(reason)}")
+      log_failure("Custom method failed", exit_failure_type(reason), reason)
       put_failure(conn, "Method failed", exit_failure_type(reason), id)
   end
 
@@ -327,11 +327,11 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
     |> on_reply.()
   rescue
     error ->
-      Logger.error("#{label}: #{Exception.format(:error, error, __STACKTRACE__)}")
+      log_failure(label, "handler_crash", error)
       put_failure(conn, label, "handler_crash", id)
   catch
     :exit, reason ->
-      Logger.error("#{label}: handler exited: #{inspect(reason)}")
+      log_failure(label, exit_failure_type(reason), reason)
       put_failure(conn, label, exit_failure_type(reason), id)
   end
 
@@ -356,11 +356,11 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
     end
   rescue
     error ->
-      Logger.error("#{label}: #{Exception.format(:error, error, __STACKTRACE__)}")
+      log_failure(label, "handler_crash", error)
       put_failure(conn, label, "handler_crash", id)
   catch
     :exit, reason ->
-      Logger.error("#{label}: handler exited: #{inspect(reason)}")
+      log_failure(label, exit_failure_type(reason), reason)
       put_failure(conn, label, exit_failure_type(reason), id)
   end
 
@@ -582,7 +582,7 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
   defp put_success_result(result, conn, id), do: put_success(conn, result, id)
   defp put_success(conn, result, id), do: %{conn | response: JSONRPC.response(id, result)}
 
-  # Error details are logged, never embedded in the JSON-RPC response: the
+  # Error shapes are logged, never embedded in the JSON-RPC response: the
   # `data.type` field carries a stable, machine-readable classification
   # instead of `inspect(reason)` output (audit M12).
   defp put_error(conn, _message, %Error.ProtocolError{} = error, id) do
@@ -595,8 +595,12 @@ defmodule ExMCP.MessageProcessor.MethodHandlers do
   end
 
   defp put_error(conn, message, reason, id) do
-    Logger.error("#{message}: #{inspect(reason)}")
+    log_failure(message, "handler_error", reason)
     put_failure(conn, message, "handler_error", id)
+  end
+
+  defp log_failure(message, type, reason) do
+    Logger.error(message, failure_type: type, reason_shape: LogSummary.describe(reason))
   end
 
   defp put_failure(conn, message, type, id) do
