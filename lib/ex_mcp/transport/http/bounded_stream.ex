@@ -20,12 +20,29 @@ defmodule ExMCP.Transport.HTTP.BoundedStream do
       when is_pid(owner) and method in [:get, :post] and is_binary(url) and is_list(headers) and
              (is_binary(body) or is_nil(body)) and is_list(opts) do
     with {:ok, uri, address} <- TargetPolicy.resolve(url, opts) do
-      pid =
-        spawn_link(fn ->
-          run(owner, method, uri, address, headers, body, opts)
-        end)
+      run = fn -> run(owner, method, uri, address, headers, body, opts) end
 
-      {:ok, pid}
+      case Keyword.get(opts, :transport_supervisor) do
+        nil ->
+          {:ok, spawn_link(run)}
+
+        supervisor ->
+          child =
+            Supervisor.child_spec(
+              {Task,
+               fn ->
+                 Process.link(owner)
+                 run.()
+               end},
+              restart: :temporary,
+              shutdown: :brutal_kill
+            )
+
+          case DynamicSupervisor.start_child(supervisor, child) do
+            {:ok, pid} -> {:ok, pid}
+            _ -> {:error, :transport_supervisor_unavailable}
+          end
+      end
     end
   end
 
@@ -55,9 +72,10 @@ defmodule ExMCP.Transport.HTTP.BoundedStream do
     result =
       with {:ok, conn} <- connect(uri, address, opts),
            {:ok, conn, request_ref} <-
-             Mint.HTTP1.request(
+             submit(
                conn,
-               method_name(method),
+               opts,
+               method,
                request_target(uri),
                headers |> normalize_headers() |> delete_header("host"),
                body
@@ -82,6 +100,22 @@ defmodule ExMCP.Transport.HTTP.BoundedStream do
     _exception -> send(owner, {:bounded_http, self(), {:error, :request_failed}})
   catch
     _kind, _reason -> send(owner, {:bounded_http, self(), {:error, :request_failed}})
+  end
+
+  defp submit(conn, opts, method, target, headers, body) do
+    case ExMCP.Transport.HTTP.admit(
+           Keyword.get(opts, :submission_admission),
+           method,
+           :submit,
+           nil
+         ) do
+      :ok ->
+        Mint.HTTP1.request(conn, method_name(method), target, headers, body)
+
+      {:error, _} = error ->
+        Mint.HTTP1.close(conn)
+        error
+    end
   end
 
   defp connect(uri, address, opts) do

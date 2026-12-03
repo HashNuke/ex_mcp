@@ -75,11 +75,20 @@ defmodule ExMCP.Transport.HTTP.TargetPolicy do
     timeout = Keyword.get(opts, :dns_timeout_ms, @default_dns_timeout_ms)
     resolver = Keyword.get(opts, :dns_resolver, DNSResolver)
 
-    result =
+    resolve = fn ->
       cond do
-        is_function(resolver, 2) -> resolver.(host, timeout)
-        is_atom(resolver) -> resolver.resolve(host, timeout)
+        resolver == DNSResolver and not is_nil(Keyword.get(opts, :transport_supervisor)) ->
+          DNSResolver.resolve_direct(host)
+
+        is_function(resolver, 2) ->
+          resolver.(host, timeout)
+
+        is_atom(resolver) ->
+          resolver.resolve(host, timeout)
       end
+    end
+
+    result = resolve_with_owner(resolve, Keyword.get(opts, :transport_supervisor), timeout)
 
     case result do
       {:ok, addresses} when is_list(addresses) and addresses != [] ->
@@ -97,6 +106,20 @@ defmodule ExMCP.Transport.HTTP.TargetPolicy do
     _exception -> {:error, :dns_failed}
   catch
     _kind, _reason -> {:error, :dns_failed}
+  end
+
+  defp resolve_with_owner(resolve, nil, _timeout), do: resolve.()
+
+  defp resolve_with_owner(resolve, supervisor, timeout) do
+    with {:ok, task} <-
+           ExMCP.Transport.HTTP.start_owned_task(supervisor, resolve, timeout) do
+      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, {:shutdown, :owned_task_timeout}} -> {:error, :dns_timeout}
+        {:exit, _reason} -> {:error, :dns_failed}
+        nil -> {:error, :dns_timeout}
+      end
+    end
   end
 
   # Validate the complete answer set before choosing an address. A mixed

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Vxpipe 1.8.1 fork
+
+- Isolate HTTP security options per client, correlate synchronous JSON-RPC replies
+  by request ID, and summarize sensitive client and server failures.
+- Preserve fragmented SSE frames. Clients can enable `:cumulative_response_budget`
+  to apply one response-byte limit across a tool request's POST and resumed event stream.
+- Support session-owned HTTP work, per-request header providers, admission
+  immediately before network submission, and separately authorized session cleanup.
+- HTTP mounts can opt into `:strict_session_version` to enforce the exact
+  negotiated version of a live session. A lost session returns 404 for a
+  supported version, so the client can initialize again.
+
 ## [1.8.1] - 2026-10-31
 
 This first published 1.8 release includes the ACP additions and MCP backports

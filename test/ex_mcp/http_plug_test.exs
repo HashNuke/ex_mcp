@@ -786,6 +786,17 @@ defmodule ExMCP.HttpPlugTest do
     put_req_header(conn, "mcp-session-id", session_id)
   end
 
+  test "strict session version rejects a different supported HTTP revision" do
+    conn =
+      session_request_conn()
+      |> put_active_legacy_session()
+      |> put_req_header("mcp-protocol-version", "2025-11-25")
+      |> HttpPlug.call(HttpPlug.init(handler: TestServer, strict_session_version: true))
+
+    assert conn.status == 400
+    assert conn.resp_body =~ "does not match the negotiated version"
+  end
+
   describe "host validation" do
     test "default allowed_hosts :any accepts any Host" do
       conn =
@@ -1938,6 +1949,27 @@ defmodule ExMCP.HttpPlugTest do
                "name" => "/mcp",
                "version" => "initialize"
              }
+    end
+
+    test "request-option callback exceptions cannot expose credentials in logs" do
+      secret = "private-handler-option-sentinel"
+
+      for option <- [:handler_opts, :principal_id] do
+        log =
+          capture_log(fn ->
+            options =
+              HttpPlug.init([
+                {:handler, TestServer},
+                {option, fn _conn -> raise "configuration callback failed: #{secret}" end}
+              ])
+
+            conn = initialize_session_conn(30) |> HttpPlug.call(options)
+            assert conn.status == 500
+            refute conn.resp_body =~ secret
+          end)
+
+        refute log =~ secret
+      end
     end
 
     test "defaults missing handler_opts to empty options" do

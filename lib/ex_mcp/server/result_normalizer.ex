@@ -20,6 +20,7 @@ defmodule ExMCP.Server.ResultNormalizer do
 
   require Logger
 
+  alias ExMCP.Internal.LogSummary
   alias ExMCP.Internal.VersionInfo
   alias ExMCP.Protocol.CacheableResult
   alias ExMCP.Protocol.ErrorCodes
@@ -225,7 +226,10 @@ defmodule ExMCP.Server.ResultNormalizer do
         :ok
 
       {:error, reason} ->
-        Logger.error("Handler returned an invalid Tasks extension result: #{inspect(reason)}")
+        Logger.error("Handler returned an invalid Tasks extension result",
+          reason_shape: LogSummary.describe(reason)
+        )
+
         {:error, ExMCP.Error.protocol_error(-32603, "Invalid task result")}
     end
   end
@@ -329,7 +333,7 @@ defmodule ExMCP.Server.ResultNormalizer do
   def error_message(prefix, reason) do
     case client_safe_detail(reason) do
       nil ->
-        Logger.error("#{prefix}: #{inspect(reason)}")
+        Logger.error(prefix, reason_shape: LogSummary.describe(reason))
         prefix
 
       detail ->

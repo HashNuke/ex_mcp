@@ -7,15 +7,24 @@ defmodule ExMCP.Client.RequestHandler do
   """
 
   require Logger
-
   @default_max_server_requests 256
-  alias ExMCP.Client.{ConnectionManager, Deadline, InputDispatcher, MRTR, NotificationListener}
+  alias ExMCP.Client.{
+    ConnectionManager,
+    Deadline,
+    InputDispatcher,
+    MRTR,
+    NotificationListener,
+    ResponseBudget
+  }
+
   alias ExMCP.Error
   alias ExMCP.Internal.{JSONRPC, LogSummary, Maps, Protocol, RequestParams, VersionRegistry}
   alias ExMCP.Protocol.{ErrorCodes, ResponseBuilder, ResultEnvelope}
   alias ExMCP.Tasks.Extension, as: TasksExtension
   alias ExMCP.Transport.HTTP
+  alias ExMCP.Transport.HTTP.LegacySSE
   alias ExMCP.Transport.HTTP.ToolHeaders
+  alias ExMCP.Transport.ReliabilityWrapper
 
   # Extra time allowed past a caller-enforced timeout before the client
   # cleans up its own pending-request bookkeeping.
@@ -287,7 +296,7 @@ defmodule ExMCP.Client.RequestHandler do
       {:ok, updated_state, response_data} ->
         # Non-SSE HTTP returns response immediately
         case Protocol.parse_message(response_data) do
-          {:result, result, _id} ->
+          {:result, result, ^id} ->
             :telemetry.execute(
               [:ex_mcp, :client, :request, :completed],
               %{},
@@ -296,7 +305,7 @@ defmodule ExMCP.Client.RequestHandler do
 
             {:reply, validate_result(result, updated_state, method), updated_state}
 
-          {:error, error_data, _id} ->
+          {:error, error_data, ^id} ->
             :telemetry.execute(
               [:ex_mcp, :client, :request, :completed],
               %{},
@@ -304,6 +313,10 @@ defmodule ExMCP.Client.RequestHandler do
             )
 
             {:reply, {:error, error_data}, updated_state}
+
+          {response_type, _response_data, _response_id}
+          when response_type in [:result, :error] ->
+            {:reply, {:error, request_stream_error(:response_id_mismatch)}, updated_state}
 
           _ ->
             {:reply, {:error, :invalid_response}, updated_state}
@@ -313,7 +326,19 @@ defmodule ExMCP.Client.RequestHandler do
         # SSE and streaming transports - track pending request
         maybe_schedule_request_timeout(id, meta, updated_state)
         pending_requests = Map.put(updated_state.pending_requests, id, {from, :single, method})
-        new_state = %{updated_state | pending_requests: pending_requests}
+
+        response_budgets =
+          if Keyword.get(updated_state.transport_opts || [], :cumulative_response_budget, false) do
+            track_response_budget(updated_state.response_budgets, request, id, updated_state)
+          else
+            updated_state.response_budgets
+          end
+
+        new_state =
+          updated_state
+          |> Map.put(:pending_requests, pending_requests)
+          |> Map.put(:response_budgets, response_budgets)
+
         {:noreply, remember_progress_token(request, id, new_state)}
 
       # The transport changed its state before failing (an auth provider
@@ -408,6 +433,45 @@ defmodule ExMCP.Client.RequestHandler do
   end
 
   defp send_request_message(request, state), do: transmit(request, state)
+
+  defp track_response_budget(
+         budgets,
+         request,
+         request_id,
+         %{
+           transport_mod: HTTP,
+           transport_state: %HTTP{protocol_era: :legacy, max_response_bytes: limit}
+         }
+       ) do
+    ResponseBudget.track(budgets, request_id, request, limit)
+  end
+
+  defp track_response_budget(
+         budgets,
+         request,
+         request_id,
+         %{transport_mod: LegacySSE, transport_state: %LegacySSE{max_response_bytes: limit}}
+       ) do
+    ResponseBudget.track(budgets, request_id, request, limit)
+  end
+
+  defp track_response_budget(
+         budgets,
+         request,
+         request_id,
+         %{transport_mod: ReliabilityWrapper, transport_state: transport_state} = state
+       ) do
+    {transport_mod, unwrapped_state} = ReliabilityWrapper.unwrap(transport_state)
+
+    track_response_budget(
+      budgets,
+      request,
+      request_id,
+      %{state | transport_mod: transport_mod, transport_state: unwrapped_state}
+    )
+  end
+
+  defp track_response_budget(budgets, _request, _request_id, _state), do: budgets
 
   defp open_request_stream(request, state, transport_state) do
     # The caller's deadline, or the client's default timeout for the request,
@@ -1152,6 +1216,7 @@ defmodule ExMCP.Client.RequestHandler do
   def drop_pending_request(state, request_id) do
     %{state | pending_requests: Map.delete(state.pending_requests, request_id)}
     |> forget_request_progress_token(request_id)
+    |> drop_response_budget(request_id)
     |> retire_async_post_task(request_id)
   end
 
@@ -1190,7 +1255,7 @@ defmodule ExMCP.Client.RequestHandler do
               Process.demonitor(ref, [:flush])
               # The worker may already have its authentication reply queued.
               # Stop it as well as forgetting it, so it cannot retry retired work.
-              Process.exit(pid, :kill)
+              if is_pid(pid), do: Process.exit(pid, :kill)
               true
 
             {ref, ^request_id} ->
@@ -1207,6 +1272,16 @@ defmodule ExMCP.Client.RequestHandler do
         state
     end
   end
+
+  # Every terminal path for a request (success, error, cancel, timeout,
+  # transport loss) drops its response budget entry as well as its pending
+  # bookkeeping, so a later message for the same id cannot charge a stale
+  # limit. Dropping an untracked id is a no-op.
+  defp drop_response_budget(%{response_budgets: _} = state, request_id) do
+    %{state | response_budgets: ResponseBudget.drop(state.response_budgets, request_id)}
+  end
+
+  defp drop_response_budget(state, _request_id), do: state
 
   defp route_subscription_acknowledgment(params, state) do
     request_id = get_in(params, ["_meta", "io.modelcontextprotocol/subscriptionId"])

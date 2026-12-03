@@ -51,6 +51,7 @@ defmodule ExMCP.Transport.SSEClient do
   defstruct [
     :url,
     :headers,
+    :headers_provider,
     :ssl_opts,
     :parent,
     :ref,
@@ -70,6 +71,8 @@ defmodule ExMCP.Transport.SSEClient do
     :consumer_ack_timeout,
     :dns_timeout_ms,
     :dns_resolver,
+    :transport_supervisor,
+    :submission_admission,
     :allowed_private_hosts,
     :httpc_profile,
     reconnect: true
@@ -78,6 +81,7 @@ defmodule ExMCP.Transport.SSEClient do
   @type t :: %__MODULE__{
           url: String.t(),
           headers: [{String.t(), String.t()}],
+          headers_provider: nil | (-> {:ok, list()} | {:error, term()}),
           ssl_opts: keyword(),
           parent: pid(),
           ref: reference() | nil,
@@ -97,6 +101,7 @@ defmodule ExMCP.Transport.SSEClient do
           consumer_ack_timeout: pos_integer(),
           dns_timeout_ms: pos_integer(),
           dns_resolver: module() | function(),
+          transport_supervisor: pid() | nil,
           allowed_private_hosts: [String.t()],
           httpc_profile: atom() | nil,
           reconnect: boolean()
@@ -110,6 +115,7 @@ defmodule ExMCP.Transport.SSEClient do
   Options:
   - `:url` - The SSE endpoint URL (required)
   - `:headers` - Additional HTTP headers
+  - `:headers_provider` - Optional callback resolving headers before each GET/reconnect
   - `:ssl_opts` - SSL options for HTTPS connections
   - `:parent` - Process to send events to (defaults to caller)
   - `:initial_retry_delay` - Initial reconnection delay in ms (default: #{@initial_retry_delay})
@@ -179,6 +185,7 @@ defmodule ExMCP.Transport.SSEClient do
     state = %__MODULE__{
       url: url,
       headers: headers,
+      headers_provider: Keyword.get(opts, :headers_provider),
       ssl_opts: ssl_opts,
       parent: parent,
       buffer: "",
@@ -193,6 +200,8 @@ defmodule ExMCP.Transport.SSEClient do
       consumer_ack_timeout: consumer_ack_timeout,
       dns_timeout_ms: dns_timeout_ms,
       dns_resolver: dns_resolver,
+      transport_supervisor: Keyword.get(opts, :transport_supervisor),
+      submission_admission: Keyword.get(opts, :submission_admission),
       allowed_private_hosts: allowed_private_hosts,
       httpc_profile: profile,
       reconnect: reconnect
@@ -216,6 +225,14 @@ defmodule ExMCP.Transport.SSEClient do
         new_state = state |> Map.put(:ref, ref) |> reset_handshake_timer()
 
         {:noreply, new_state}
+
+      {:error, reason} when reason in [:mcp_credentials_unavailable, :session_retired] ->
+        Logger.warning("SSE connection terminated",
+          reason_shape: LogSummary.describe(reason)
+        )
+
+        send(state.parent, {:sse_error, self(), reason})
+        {:stop, :normal, state}
 
       {:error, reason} ->
         Logger.warning("SSE connection failed",
@@ -429,17 +446,17 @@ defmodule ExMCP.Transport.SSEClient do
 
   @impl true
   def format_status(status) do
-    Redaction.status(status, fn
-      %__MODULE__{} = state ->
-        %{
-          state
-          | headers: Redaction.headers(state.headers),
-            ssl_opts: Redaction.secret(state.ssl_opts),
-            url: Redaction.url(state.url)
-        }
+    redacted = Redaction.status(status, &Redaction.sse_client/1)
 
-      state ->
-        state
+    # `reason`, `message` and `log` travel with the redacted state in crash
+    # reports and `:sys.get_status/1` and may carry the same credentials, so
+    # they never pass through raw.
+    Enum.reduce([:reason, :message, :log], redacted, fn key, acc ->
+      case Map.fetch(acc, key) do
+        {:ok, nil} -> acc
+        {:ok, _value} -> Map.put(acc, key, Redaction.redacted())
+        :error -> acc
+      end
     end)
   end
 
@@ -465,23 +482,42 @@ defmodule ExMCP.Transport.SSEClient do
   # Private functions
 
   defp connect_sse(state) do
-    headers = build_headers(state)
-
-    BoundedStream.start(
-      self(),
-      :get,
-      state.url,
-      headers,
-      nil,
-      connect_timeout: state.connect_timeout,
-      transport_opts: state.ssl_opts,
-      max_response_bytes: state.max_response_bytes,
-      delivery_timeout: state.consumer_ack_timeout + 1_000,
-      dns_timeout_ms: state.dns_timeout_ms,
-      dns_resolver: state.dns_resolver,
-      allowed_private_hosts: state.allowed_private_hosts
-    )
+    with {:ok, headers} <- request_headers(state) do
+      BoundedStream.start(
+        self(),
+        :get,
+        state.url,
+        headers,
+        nil,
+        connect_timeout: state.connect_timeout,
+        transport_opts: state.ssl_opts,
+        max_response_bytes: state.max_response_bytes,
+        delivery_timeout: state.consumer_ack_timeout + 1_000,
+        dns_timeout_ms: state.dns_timeout_ms,
+        dns_resolver: state.dns_resolver,
+        transport_supervisor: state.transport_supervisor,
+        submission_admission: state.submission_admission,
+        allowed_private_hosts: state.allowed_private_hosts
+      )
+    end
   end
+
+  defp request_headers(%{headers_provider: nil} = state), do: {:ok, build_headers(state)}
+
+  defp request_headers(%{headers_provider: provider} = state) when is_function(provider, 0) do
+    case provider.() do
+      {:ok, headers} when is_list(headers) ->
+        {:ok, build_headers(%{state | headers: headers})}
+
+      {:error, reason} when reason in [:mcp_credentials_unavailable, :session_retired] ->
+        {:error, reason}
+
+      _ ->
+        {:error, :headers_unavailable}
+    end
+  end
+
+  defp request_headers(_state), do: {:error, :headers_unavailable}
 
   defp httpc_profile do
     index = rem(:erlang.unique_integer([:positive, :monotonic]), length(@httpc_profiles))
@@ -512,8 +548,14 @@ defmodule ExMCP.Transport.SSEClient do
       end
 
     # Merge with user-provided headers
-    state.headers
-    |> Headers.delete("accept-encoding")
+    headers = Headers.delete(state.headers, "accept-encoding")
+
+    headers =
+      if state.last_event_id,
+        do: Headers.delete(headers, "last-event-id"),
+        else: headers
+
+    headers
     |> Kernel.++(headers_with_id)
     |> Enum.uniq_by(fn {k, _} -> String.downcase(to_string(k)) end)
   end

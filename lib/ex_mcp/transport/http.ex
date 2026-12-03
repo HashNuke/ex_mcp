@@ -112,7 +112,7 @@ defmodule ExMCP.Transport.HTTP do
   }
 
   alias ExMCP.Protocol.VersionNegotiator
-  alias ExMCP.Transport.{SecurityGuard, SSEClient}
+  alias ExMCP.Transport.{SecurityGuard, SSEClient, StreamMessage}
 
   alias ExMCP.Transport.HTTP.{
     BoundedClient,
@@ -135,6 +135,7 @@ defmodule ExMCP.Transport.HTTP do
     :use_sse,
     :last_event_id,
     :last_response,
+    :last_response_bytes,
     :timeouts,
     :protocol_version,
     :protocol_era,
@@ -154,6 +155,10 @@ defmodule ExMCP.Transport.HTTP do
     # made with this state (see put_deadline/2); nil when only the configured
     # timeouts apply.
     :deadline,
+    :transport_supervisor,
+    :transport_ref,
+    :submission_admission,
+    :cleanup_permission,
     tool_headers: %{},
     tool_listing_generation: 0,
     tool_headers_generation: 0,
@@ -176,6 +181,7 @@ defmodule ExMCP.Transport.HTTP do
           use_sse: boolean(),
           last_event_id: String.t() | nil,
           last_response: map() | nil,
+          last_response_bytes: non_neg_integer() | nil,
           timeouts: map(),
           protocol_version: String.t(),
           protocol_era: :legacy | :modern | :unknown,
@@ -194,7 +200,11 @@ defmodule ExMCP.Transport.HTTP do
           dns_resolver: module() | function(),
           allowed_private_hosts: [String.t()],
           deadline: integer() | nil,
-          granted_scopes: [String.t()] | nil
+          granted_scopes: [String.t()] | nil,
+          transport_supervisor: pid() | nil,
+          transport_ref: reference() | nil,
+          submission_admission: any(),
+          cleanup_permission: any()
         }
 
   @default_endpoint "/mcp/v1"
@@ -313,7 +323,10 @@ defmodule ExMCP.Transport.HTTP do
       max_request_bytes: max_request_bytes,
       dns_timeout_ms: dns_timeout_ms,
       dns_resolver: dns_resolver,
-      allowed_private_hosts: allowed_private_hosts
+      allowed_private_hosts: allowed_private_hosts,
+      transport_supervisor: Keyword.get(config, :transport_supervisor),
+      submission_admission: Keyword.get(config, :submission_admission),
+      transport_ref: make_ref()
     }
 
     # Validate security configuration
@@ -327,6 +340,7 @@ defmodule ExMCP.Transport.HTTP do
              | auth_provider: auth_provider,
                auth_provider_state: auth_provider_state
            }),
+         {:ok, state} <- resolve_transport_supervisor(state),
          :ok <- validate_security(state),
          :ok <- TargetPolicy.validate_options(network_policy_options(state)) do
       if use_sse do
@@ -384,72 +398,121 @@ defmodule ExMCP.Transport.HTTP do
 
   def send_keeping_state(message, %__MODULE__{use_sse: true, sse_pid: sse_pid} = state)
       when is_pid(sse_pid) do
-    case apply_provider_token(state) do
-      {:ok, request_state} -> start_async_post(message, state, request_state)
-      {:error, _reason, _state} = error -> error
+    if full_header_provider?(state) do
+      start_async_post(message, state, state)
+    else
+      with {:ok, request_state} <- apply_provider_token(state) do
+        start_async_post(message, state, request_state)
+      end
     end
   end
 
   def send_keeping_state(message, %__MODULE__{} = state), do: send_sync(message, state)
 
+  defp full_header_provider?(state),
+    do: state.auth_provider != nil and function_exported?(state.auth_provider, :get_headers, 1)
+
   defp start_async_post(message, state, request_state) do
     parent = self()
     request_id = extract_request_id(message)
     {page_info, request_state} = prepare_tool_list_page(message, request_state)
-
     client_auth? = Process.get({ExMCP.Client, :client}) == true
 
-    task_pid =
+    perform = fn reference ->
+      outcome =
+        with :ok <- admit(state.submission_admission, :post, :prepare, state.cleanup_permission),
+             {:ok, current} <- async_headers(request_state) do
+          opts = [page_info: page_info, count_response_bytes: true]
+
+          if client_auth?,
+            do: perform_async(message, current, parent, opts),
+            else: perform_async_standalone(message, current, parent, opts)
+        end
+
+      {result, bytes} =
+        case outcome do
+          {:counted, result, bytes} -> {result, bytes}
+          result -> {result, 0}
+        end
+
+      changes = result_state_changes(request_state, result)
+
+      meta = %{
+        task_ref: reference,
+        task_pid: self(),
+        request_id: request_id,
+        sent_session_key: session_key(request_state),
+        deadline: request_state.deadline,
+        tool_list: page_info,
+        response_bytes: bytes,
+        state_changes: if(client_auth?, do: Map.drop(changes, @client_auth_fields), else: changes)
+      }
+
+      send(parent, {:async_post_result, without_state(result), meta})
+    end
+
+    with :ok <- register_post_worker(state, parent, request_id, client_auth?, perform) do
+      {:ok,
+       %{
+         state
+         | access_token: request_state.access_token,
+           headers: request_state.headers,
+           auth_provider_state: request_state.auth_provider_state,
+           tool_listing_generation: request_state.tool_listing_generation
+       }}
+    end
+  end
+
+  defp async_headers(state) do
+    if full_header_provider?(state), do: apply_provider_token(state), else: {:ok, state}
+  end
+
+  defp register_post_worker(%{transport_supervisor: nil}, parent, id, client_auth?, perform) do
+    pid =
       spawn(fn ->
-        task_ref =
-          receive do
-            {:start_async_post, ref} -> ref
-          after
-            5_000 -> nil
-          end
-
-        result =
-          if client_auth? do
-            perform_async(message, request_state, parent, page_info: page_info)
-          else
-            perform_async_standalone(message, request_state, parent, page_info: page_info)
-          end
-
-        changes = result_state_changes(request_state, result)
-        changes = if client_auth?, do: Map.drop(changes, @client_auth_fields), else: changes
-
-        meta = %{
-          task_ref: task_ref,
-          task_pid: self(),
-          request_id: request_id,
-          sent_session_key: session_key(request_state),
-          deadline: request_state.deadline,
-          tool_list: page_info,
-          state_changes: changes
-        }
-
-        send(parent, {:async_post_result, without_state(result), meta})
+        receive do
+          {:start_async_post, ref} -> perform.(ref)
+        after
+          5_000 -> :ok
+        end
       end)
 
-    task_ref = Process.monitor(task_pid)
-    send(parent, {:async_post_task, task_ref, request_id})
-    send(parent, {:async_post_task, task_ref, request_id, task_pid})
-    if not client_auth?, do: send(task_pid, {:start_async_post, task_ref})
+    ref = Process.monitor(pid)
+    send(parent, {:async_post_task, ref, id})
+    send(parent, {:async_post_task, ref, id, pid})
+    if not client_auth?, do: send(pid, {:start_async_post, ref})
+    :ok
+  end
 
-    {:ok,
-     %{
-       state
-       | access_token: request_state.access_token,
-         headers: request_state.headers,
-         auth_provider_state: request_state.auth_provider_state,
-         tool_listing_generation: request_state.tool_listing_generation
-     }}
+  defp register_post_worker(state, parent, id, _client_auth?, perform) do
+    child =
+      Supervisor.child_spec(
+        {Task,
+         fn ->
+           receive do
+             {:ex_mcp_post, ^parent, reference} -> perform.(reference)
+           end
+         end},
+        restart: :temporary,
+        shutdown: :brutal_kill
+      )
+
+    case DynamicSupervisor.start_child(state.transport_supervisor, child) do
+      {:ok, pid} ->
+        send(parent, {:async_post_task, state.transport_ref, pid, id})
+        :ok
+
+      {:error, _reason} ->
+        {:error, :transport_supervisor_unavailable}
+    end
+  catch
+    :exit, _reason -> {:error, :transport_supervisor_unavailable}
   end
 
   defp send_sync(message, state) do
-    case apply_provider_token(state) do
-      {:ok, request_state} -> exchange(message, request_state, [])
-      {:error, _reason, _state} = error -> error
+    with :ok <- admit(state.submission_admission, :post, :prepare, state.cleanup_permission),
+         {:ok, request_state} <- apply_provider_token(state) do
+      exchange(message, request_state, [])
     end
   end
 
@@ -461,10 +524,10 @@ defmodule ExMCP.Transport.HTTP do
   defp exchange(message, state, opts) do
     case perform_with_token(message, state, opts) do
       {:ok, response} ->
-        handle_http_response(response, state, message, opts)
+        process_post_response(response, state, message, opts)
 
       {:ok, response, new_state} ->
-        case handle_http_response(response, new_state, message, opts) do
+        case process_post_response(response, new_state, message, opts) do
           {:error, reason} -> {:error, reason, new_state}
           result -> result
         end
@@ -477,6 +540,124 @@ defmodule ExMCP.Transport.HTTP do
     end
   end
 
+  defp resolve_transport_supervisor(%{transport_supervisor: nil} = state), do: {:ok, state}
+
+  defp resolve_transport_supervisor(state) do
+    case GenServer.whereis(state.transport_supervisor) do
+      pid when is_pid(pid) and node(pid) == node() ->
+        if Process.alive?(pid),
+          do: {:ok, %{state | transport_supervisor: pid}},
+          else: {:error, :transport_supervisor_unavailable}
+
+      _unavailable ->
+        {:error, :transport_supervisor_unavailable}
+    end
+  end
+
+  @doc false
+  def start_owned_task(supervisor, perform, timeout) when is_pid(supervisor) do
+    caller = self()
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    guard =
+      Supervisor.child_spec(
+        {Task, fn -> owned_task_guard(caller, deadline) end},
+        restart: :temporary,
+        shutdown: :brutal_kill
+      )
+
+    with {:ok, guardian} <- DynamicSupervisor.start_child(supervisor, guard) do
+      start_owned_worker(supervisor, guardian, caller, perform)
+    end
+  catch
+    :exit, _reason -> {:error, :transport_supervisor_unavailable}
+  end
+
+  defp start_owned_worker(supervisor, guardian, caller, perform) do
+    child =
+      Supervisor.child_spec(
+        {Task,
+         fn ->
+           Process.link(guardian)
+
+           receive do
+             {:ex_mcp_work, ^caller, reference} ->
+               send(guardian, {:ex_mcp_bind, self()})
+
+               receive do
+                 {:ex_mcp_run, ^guardian} -> send(caller, {reference, perform.()})
+               end
+           end
+         end},
+        restart: :temporary,
+        shutdown: :brutal_kill
+      )
+
+    case DynamicSupervisor.start_child(supervisor, child) do
+      {:ok, pid} ->
+        reference = Process.monitor(pid)
+        send(pid, {:ex_mcp_work, caller, reference})
+
+        {:ok,
+         %Task{pid: pid, ref: reference, owner: caller, mfa: {__MODULE__, :start_owned_task, 3}}}
+
+      {:error, _reason} ->
+        Process.exit(guardian, :kill)
+        {:error, :transport_supervisor_unavailable}
+    end
+  catch
+    :exit, _reason ->
+      Process.exit(guardian, :kill)
+      {:error, :transport_supervisor_unavailable}
+  end
+
+  defp owned_task_guard(caller, deadline) do
+    caller_ref = Process.monitor(caller)
+
+    receive do
+      {:ex_mcp_bind, worker} ->
+        if System.monotonic_time(:millisecond) >= deadline,
+          do: exit({:shutdown, :owned_task_timeout})
+
+        if not Process.alive?(caller), do: exit({:shutdown, :owned_task_cancelled})
+        worker_ref = Process.monitor(worker)
+        send(worker, {:ex_mcp_run, self()})
+        await_owned_task(caller_ref, worker_ref, deadline)
+
+      {:DOWN, ^caller_ref, :process, _pid, _reason} ->
+        exit({:shutdown, :owned_task_cancelled})
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) ->
+        exit({:shutdown, :owned_task_timeout})
+    end
+  end
+
+  defp await_owned_task(caller_ref, worker_ref, deadline) do
+    receive do
+      {:DOWN, ^caller_ref, :process, _pid, _reason} ->
+        exit({:shutdown, :owned_task_cancelled})
+
+      {:DOWN, ^worker_ref, :process, _pid, _reason} ->
+        :ok
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) ->
+        exit({:shutdown, :owned_task_timeout})
+    end
+  end
+
+  @doc false
+  def stop_workers(%__MODULE__{transport_supervisor: nil}), do: :ok
+
+  def stop_workers(%__MODULE__{transport_supervisor: supervisor}) do
+    for {_id, pid, _type, _modules} <- DynamicSupervisor.which_children(supervisor) do
+      DynamicSupervisor.terminate_child(supervisor, pid)
+    end
+
+    :ok
+  catch
+    :exit, _reason -> :ok
+  end
+
   defp perform_with_token(body, %{auth_provider: provider} = state, opts)
        when not is_nil(provider) do
     case perform_http_request(body, state, opts) do
@@ -486,6 +667,9 @@ defmodule ExMCP.Transport.HTTP do
       {:error, reason} ->
         {:error, reason, state}
     end
+  catch
+    :exit, :mcp_credentials_unavailable -> {:error, :mcp_credentials_unavailable}
+    :exit, :session_retired -> {:error, :session_retired}
   end
 
   defp perform_with_token(body, state, opts) do
@@ -509,6 +693,9 @@ defmodule ExMCP.Transport.HTTP do
       {:error, reason} ->
         {:error, reason}
     end
+  catch
+    :exit, :mcp_credentials_unavailable -> {:error, :mcp_credentials_unavailable}
+    :exit, :session_retired -> {:error, :session_retired}
   end
 
   defp perform_async_standalone(message, state, parent, opts) do
@@ -519,6 +706,9 @@ defmodule ExMCP.Transport.HTTP do
       )
 
     exchange(message, state, [event_stream: stream] ++ opts)
+  catch
+    :exit, :mcp_credentials_unavailable -> {:error, :mcp_credentials_unavailable}
+    :exit, :session_retired -> {:error, :session_retired}
   end
 
   defp perform_async(message, state, parent, opts, attempts \\ 0) do
@@ -534,7 +724,7 @@ defmodule ExMCP.Transport.HTTP do
       {:ok, response} ->
         case extract_auth_status(response, state) do
           :ok ->
-            handle_http_response(response, state, message, opts)
+            process_post_response(response, state, message, opts)
 
           {kind, www_auth} when attempts < 2 ->
             case await_authentication(parent, kind, www_auth, state) do
@@ -556,12 +746,62 @@ defmodule ExMCP.Transport.HTTP do
             end
 
           _challenge ->
-            handle_http_response(response, state, message, opts)
+            process_post_response(response, state, message, opts)
         end
 
       {:error, reason} ->
         {:error, reason}
     end
+  catch
+    :exit, :mcp_credentials_unavailable -> {:error, :mcp_credentials_unavailable}
+    :exit, :session_retired -> {:error, :session_retired}
+  end
+
+  defp process_post_response(response, state, message, opts) do
+    result = handle_http_response(response, state, message, opts)
+
+    if opts[:count_response_bytes],
+      do: {:counted, result, response_payload_bytes(response)},
+      else: result
+  end
+
+  defp response_payload_bytes({_status_line, headers, body}) do
+    body = if is_list(body), do: List.to_string(body), else: body
+    content_type = Headers.get(headers, "content-type") || ""
+
+    if String.contains?(content_type, "text/event-stream") do
+      body
+      |> SSE.parse_complete()
+      |> Enum.reduce(0, fn event, total ->
+        case event[:data] do
+          data when is_binary(data) -> total + byte_size(data)
+          _no_data -> total
+        end
+      end)
+    else
+      byte_size(body)
+    end
+  end
+
+  defp admit!(state, method, stage) do
+    case admit(state.submission_admission, method, stage, state.cleanup_permission) do
+      :ok -> :ok
+      {:error, _} -> exit(:session_retired)
+    end
+  end
+
+  @doc false
+  def admit(nil, _method, _stage, _permission), do: :ok
+
+  def admit(callback, method, stage, permission) when is_function(callback, 3) do
+    case callback.(method, stage, permission) do
+      :ok -> :ok
+      _ -> {:error, :session_retired}
+    end
+  rescue
+    _ -> {:error, :session_retired}
+  catch
+    _, _ -> {:error, :session_retired}
   end
 
   @auth_wait_ms 600_000
@@ -692,27 +932,40 @@ defmodule ExMCP.Transport.HTTP do
 
   defp apply_provider_token(%{auth_provider: provider, auth_provider_state: ps} = state)
        when not is_nil(provider) do
-    case provider_call(fn -> provider.get_token(ps) end) do
-      {:ok, {:ok, nil, new_ps}} ->
-        {:ok, %{drop_provider_token(state) | auth_provider_state: new_ps}}
+    if function_exported?(provider, :get_headers, 1) do
+      case provider_call(fn -> provider.get_headers(ps) end) do
+        {:ok, {:ok, headers, new_ps}} when is_list(headers) ->
+          {:ok, %{state | auth_provider_state: new_ps, headers: headers}}
 
-      {:ok, {:ok, token, new_ps}} when is_binary(token) ->
-        {:ok,
-         %{
-           state
-           | auth_provider_state: new_ps,
-             access_token: token,
-             headers: put_bearer_header(state.headers, token)
-         }}
+        {:failed, :session_retired} ->
+          {:error, :session_retired, state}
 
-      {:ok, {:error, reason}} ->
-        refuse_provider_token(state, provider, redact_provider_reason(reason))
+        _failure ->
+          {:error, :mcp_credentials_unavailable, %{state | headers: [], access_token: nil}}
+      end
+    else
+      case provider_call(fn -> provider.get_token(ps) end) do
+        {:ok, {:ok, nil, new_ps}} ->
+          {:ok, %{drop_provider_token(state) | auth_provider_state: new_ps}}
 
-      {:ok, _invalid} ->
-        refuse_provider_token(state, provider, :invalid_token_result)
+        {:ok, {:ok, token, new_ps}} when is_binary(token) ->
+          {:ok,
+           %{
+             state
+             | auth_provider_state: new_ps,
+               access_token: token,
+               headers: put_bearer_header(state.headers, token)
+           }}
 
-      {:failed, reason} ->
-        refuse_provider_token(state, provider, reason)
+        {:ok, {:error, reason}} ->
+          refuse_provider_token(state, provider, redact_provider_reason(reason))
+
+        {:ok, _invalid} ->
+          refuse_provider_token(state, provider, :invalid_token_result)
+
+        {:failed, reason} ->
+          refuse_provider_token(state, provider, reason)
+      end
     end
   end
 
@@ -741,7 +994,11 @@ defmodule ExMCP.Transport.HTTP do
   rescue
     exception -> {:failed, {:raised, exception.__struct__}}
   catch
-    kind, _reason -> {:failed, kind}
+    :exit, reason when reason in [:mcp_credentials_unavailable, :session_retired] ->
+      {:failed, reason}
+
+    kind, _reason ->
+      {:failed, kind}
   end
 
   defp redact_provider_reason(reason) when is_atom(reason), do: reason
@@ -996,7 +1253,7 @@ defmodule ExMCP.Transport.HTTP do
 
     config =
       :http
-      |> SecurityConfig.get_transport_config()
+      |> SecurityConfig.get_transport_config(client_security_config(state))
       |> with_connection_trust(state)
 
     case SecurityGuard.validate_request(security_request, config) do
@@ -1020,6 +1277,9 @@ defmodule ExMCP.Transport.HTTP do
         transport_opts: transport_opts,
         dns_timeout_ms: state.dns_timeout_ms,
         dns_resolver: state.dns_resolver,
+        transport_supervisor: state.transport_supervisor,
+        submission_admission: state.submission_admission,
+        cleanup_permission: state.cleanup_permission,
         allowed_private_hosts: state.allowed_private_hosts
       )
     end
@@ -1206,7 +1466,7 @@ defmodule ExMCP.Transport.HTTP do
   defp with_connection_trust(config, _state), do: config
 
   defp extract_user_id(state) do
-    config = SecurityConfig.get_transport_config(:http)
+    config = SecurityConfig.get_transport_config(:http, client_security_config(state))
 
     case Map.get(config, :user_id_resolver) do
       nil ->
@@ -1235,6 +1495,9 @@ defmodule ExMCP.Transport.HTTP do
         resolver.(state)
     end
   end
+
+  defp client_security_config(%{security: security}) when is_map(security), do: security
+  defp client_security_config(_state), do: %{}
 
   defp handle_http_response({status_line, headers, body}, sent_state, request_body, opts) do
     # Convert charlist to binary if needed (httpc returns charlists by default)
@@ -1282,7 +1545,7 @@ defmodule ExMCP.Transport.HTTP do
     with {:ok, %{"error" => %{"code" => code, "message" => message}} = response}
          when is_integer(code) and is_binary(message) <- Jason.decode(body),
          true <- answers_request?(response, request_body) do
-      {:ok, %{state | last_response: response}, Jason.encode!(response)}
+      {:ok, %{state | last_response: response, last_response_bytes: byte_size(body)}, body}
     else
       _not_json_rpc -> {:error, {:http_error, 404, body}}
     end
@@ -1311,7 +1574,8 @@ defmodule ExMCP.Transport.HTTP do
       case Jason.decode(body) do
         {:ok, response} ->
           state = cache_tool_headers(state, request_body, response, opts)
-          {:ok, %{state | last_response: response}, Jason.encode!(response)}
+
+          {:ok, %{state | last_response: response, last_response_bytes: byte_size(body)}, body}
 
         {:error, reason} ->
           {:error, {:json_decode_error, reason}}
@@ -1416,7 +1680,9 @@ defmodule ExMCP.Transport.HTTP do
     case Jason.decode(json_data) do
       {:ok, response} ->
         state = cache_tool_headers(state, request_body, response, opts)
-        {:ok, %{state | last_response: response}, Jason.encode!(response)}
+
+        {:ok, %{state | last_response: response, last_response_bytes: byte_size(json_data)},
+         json_data}
 
       {:error, _reason} ->
         reconnect_deferred_sse(state)
@@ -1431,52 +1697,47 @@ defmodule ExMCP.Transport.HTTP do
   end
 
   @impl true
-  def receive_message(%__MODULE__{use_sse: true, sse_pid: sse_pid} = state)
-      when is_pid(sse_pid) do
-    # Ensure SSEClient sends events to the calling process (may be the receiver task,
-    # not the process that originally started the SSE connection)
-    send(sse_pid, {:change_parent, self()})
-
-    receive do
-      {:sse_event, ^sse_pid, %{data: data} = event} ->
-        receive_sse_event(data, event, state)
-
-      {:sse_error, ^sse_pid, reason} ->
-        {:error, stream_error(reason, state)}
-
-      # A server may close the session's GET stream at any time, and an
-      # ExMCP server closes it when its request process ends. The session
-      # lives on: the SSE client opens the stream again with Last-Event-ID,
-      # so the receiver keeps waiting rather than reporting the connection
-      # closed, which would drop the session and fail every pending request.
-      # Errors, such as a 404 for an expired session, still end the
-      # connection.
-      {:sse_closed, ^sse_pid} ->
-        receive_message(state)
-
-      # The SSE client answers a 405 by giving up on the stream: the server
-      # no longer offers one. The first GET's 405 reaches the process that
-      # opened the stream, so this is a reopened GET. Requests and their
-      # responses don't need the stream, so the connection carries on
-      # POST-only, as when the server never offered one, and the reader
-      # stops instead of waiting for events that won't come.
-      {:sse_not_supported, ^sse_pid} ->
-        {:error, :stream_withdrawn}
+  def receive_message(state) do
+    case receive_stream_message(state) do
+      {:ok, %StreamMessage{payload: payload}, new_state} -> {:ok, payload, new_state}
+      other -> other
     end
   end
 
-  def receive_message(%__MODULE__{last_response: response} = state)
-      when response != nil do
-    # Return stored response (from POST) and clear it
-    {:ok, response, %{state | last_response: nil}}
+  @doc false
+  # Size-carrying receive path for the ConnectionManager receiver. The public
+  # receive_message/1 above keeps the upstream plain-map contract; the
+  # receiver needs the original GET event bytes for response budgets, so it
+  # calls this directly (see ConnectionManager.receive_loop/3).
+  @spec receive_stream_message(t()) ::
+          {:ok, StreamMessage.t(), t()} | {:error, term()}
+  def receive_stream_message(%__MODULE__{use_sse: true, sse_pid: sse_pid} = state)
+      when is_pid(sse_pid) do
+    send(sse_pid, {:change_parent, self()})
+    monitor = Process.monitor(sse_pid)
+
+    try do
+      stream_loop(state, sse_pid, monitor)
+    after
+      Process.demonitor(monitor, [:flush])
+    end
   end
 
-  def receive_message(%__MODULE__{use_sse: true, sse_pid: nil} = state) do
+  def receive_stream_message(%__MODULE__{last_response: response} = state)
+      when response != nil do
+    # Return stored response (from POST) and clear it
+    bytes = state.last_response_bytes || 0
+
+    {:ok, %StreamMessage{payload: response, response_bytes: bytes},
+     %{state | last_response: nil, last_response_bytes: nil}}
+  end
+
+  def receive_stream_message(%__MODULE__{use_sse: true, sse_pid: nil} = state) do
     # SSE enabled but no stream started yet (no session ID from server).
     # Wait for SSE to connect, or a 405/error indicating SSE not supported.
     receive do
       {:sse_connected, pid} ->
-        receive_message(%{state | sse_pid: pid})
+        receive_stream_message(%{state | sse_pid: pid})
 
       {:sse_not_supported, _pid} ->
         # Server doesn't support SSE — fall back to sync mode
@@ -1488,45 +1749,83 @@ defmodule ExMCP.Transport.HTTP do
     end
   end
 
-  def receive_message(%__MODULE__{use_sse: false} = _state) do
+  def receive_stream_message(%__MODULE__{use_sse: false} = _state) do
     # Non-SSE mode — responses returned directly from send_message
     {:error, :not_supported_in_sync_mode}
   end
 
-  def receive_message(%__MODULE__{} = _state) do
+  def receive_stream_message(%__MODULE__{} = _state) do
     {:error, :not_connected}
+  end
+
+  # Single-monitor tail loop for the session GET stream. The outer
+  # receive_stream_message/1 owns the monitor; this loop never monitors, so
+  # long-lived receivers don't accumulate monitors. :sse_closed means the
+  # server closed the stream (an ExMCP server does this when its request
+  # process ends): the SSE client reconnects with Last-Event-ID, so the
+  # reader keeps waiting. :sse_connected arrives when a reconnect opens a
+  # new stream and is also just waited out. Errors end the connection, with
+  # a 404 on an established session mapped to expiry; a 405 means the server
+  # withdrew the stream and the reader stops with :stream_withdrawn.
+  defp stream_loop(state, sse_pid, monitor) do
+    receive do
+      {:sse_event, ^sse_pid, %{data: data} = event} ->
+        case stream_event(data, event, state) do
+          {:ok, payload, bytes, new_state} ->
+            {:ok, %StreamMessage{payload: payload, response_bytes: bytes}, new_state}
+
+          {:skip, new_state} ->
+            stream_loop(new_state, sse_pid, monitor)
+
+          {:error, _reason} = error ->
+            error
+        end
+
+      {:sse_error, ^sse_pid, reason} ->
+        {:error, stream_error(reason, state)}
+
+      {:sse_closed, ^sse_pid} ->
+        stream_loop(state, sse_pid, monitor)
+
+      {:sse_not_supported, ^sse_pid} ->
+        {:error, :stream_withdrawn}
+
+      {:sse_connected, ^sse_pid} ->
+        stream_loop(state, sse_pid, monitor)
+
+      {:DOWN, ^monitor, :process, ^sse_pid, _reason} ->
+        {:error, :connection_closed}
+    end
   end
 
   # MCP messages travel in `message` events, the SSE default. Other events,
   # such as the `connected` event an ExMCP server opens its GET stream with,
   # aren't JSON-RPC messages, and the client skips them, as the TypeScript
   # SDK's client does.
-  defp receive_sse_event(_data, %{type: type} = event, state)
+  defp stream_event(_data, %{type: type} = event, state)
        when type not in [nil, "message"] do
     send(state.sse_pid, {:sse_event_ack, self()})
     event_id = Map.get(event, :id)
-    receive_message(if event_id, do: %{state | last_event_id: event_id}, else: state)
+    {:skip, if(event_id, do: %{state | last_event_id: event_id}, else: state)}
   end
 
-  defp receive_sse_event(data, event, state) do
+  defp stream_event(data, event, state) do
     send(state.sse_pid, {:sse_event_ack, self()})
     event_id = Map.get(event, :id)
     new_state = if event_id, do: %{state | last_event_id: event_id}, else: state
 
     case Jason.decode(data) do
       {:ok, %{"type" => "keep-alive"}} ->
-        # Ignore keep-alive messages and continue receiving
-        receive_message(new_state)
+        {:skip, new_state}
 
       {:ok, message} ->
-        {:ok, message, new_state}
+        {:ok, message, byte_size(data), new_state}
 
       {:error, reason} ->
         {:error, {:json_decode_error, reason}}
     end
   end
 
-  # A legacy GET also carries the session it belongs to.
   defp stream_error({:http_error, 404} = reason, %__MODULE__{session_id: session})
        when is_binary(session),
        do: {:session_expired, {:sse_error, reason}}
@@ -1547,6 +1846,42 @@ defmodule ExMCP.Transport.HTTP do
   def terminate_session(%__MODULE__{session_id: nil}), do: :ok
 
   def terminate_session(%__MODULE__{session_id: session_id} = state) when is_binary(session_id) do
+    case session_credentials(state) do
+      {:ok, current} -> terminate_authorized_session(current)
+      {:error, :credentials_unavailable} -> :ok
+    end
+  end
+
+  defp session_credentials(state) do
+    :ok = admit!(state, :delete, :prepare)
+    provider = state.auth_provider
+
+    cond do
+      provider && function_exported?(provider, :get_cleanup_headers, 1) ->
+        case provider.get_cleanup_headers(state.auth_provider_state) do
+          {:ok, headers, current} when is_list(headers) ->
+            {:ok, %{state | headers: headers, auth_provider_state: current}}
+
+          _ ->
+            {:error, :credentials_unavailable}
+        end
+
+      provider && not is_nil(state.transport_supervisor) ->
+        {:error, :credentials_unavailable}
+
+      true ->
+        case apply_provider_token(state) do
+          {:ok, current} -> {:ok, current}
+          _ -> {:error, :credentials_unavailable}
+        end
+    end
+  rescue
+    _ -> {:error, :credentials_unavailable}
+  catch
+    :exit, _reason -> {:error, :credentials_unavailable}
+  end
+
+  defp terminate_authorized_session(%__MODULE__{session_id: session_id} = state) do
     url = state.base_url <> state.endpoint
 
     headers = [
@@ -1567,6 +1902,9 @@ defmodule ExMCP.Transport.HTTP do
           transport_opts: transport_opts,
           dns_timeout_ms: state.dns_timeout_ms,
           dns_resolver: state.dns_resolver,
+          transport_supervisor: state.transport_supervisor,
+          submission_admission: state.submission_admission,
+          cleanup_permission: state.cleanup_permission,
           allowed_private_hosts: state.allowed_private_hosts
         )
       end
@@ -1599,6 +1937,9 @@ defmodule ExMCP.Transport.HTTP do
       transport: :http,
       session_id_hash: if(state.session_id, do: LogSummary.fingerprint(state.session_id))
     })
+
+    # Stop local owned work even if remote session termination stalls or fails.
+    stop_workers(state)
 
     # Best-effort session termination before closing
     terminate_session(state)
@@ -1812,6 +2153,9 @@ defmodule ExMCP.Transport.HTTP do
       autoredirect: false,
       dns_timeout_ms: state.dns_timeout_ms,
       dns_resolver: state.dns_resolver,
+      transport_supervisor: state.transport_supervisor,
+      submission_admission: state.submission_admission,
+      cleanup_permission: state.cleanup_permission,
       allowed_private_hosts: state.allowed_private_hosts
     ]
 
@@ -1952,6 +2296,36 @@ defmodule ExMCP.Transport.HTTP do
       opts = [
         url: url,
         headers: sse_headers,
+        headers_provider: fn ->
+          try do
+            :ok = admit!(state, :get, :prepare)
+
+            case apply_provider_token(state) do
+              {:ok, current} ->
+                headers = [{@session_header, current.session_id} | current.headers]
+
+                headers =
+                  if current.last_event_id,
+                    do: [{"Last-Event-ID", current.last_event_id} | headers],
+                    else: headers
+
+                sanitize_http_request("GET", url, headers, current)
+
+              {:error, reason, _state}
+              when reason in [:mcp_credentials_unavailable, :session_retired] ->
+                {:error, reason}
+
+              _ ->
+                {:error, :headers_unavailable}
+            end
+          rescue
+            _ -> {:error, :headers_unavailable}
+          catch
+            :exit, :mcp_credentials_unavailable -> {:error, :mcp_credentials_unavailable}
+            :exit, :session_retired -> {:error, :session_retired}
+            :exit, _reason -> {:error, :headers_unavailable}
+          end
+        end,
         initial_retry_delay: state.retry_delay,
         max_retry_delay: state.max_retry_delay,
         ssl_opts: transport_opts,
@@ -1963,10 +2337,13 @@ defmodule ExMCP.Transport.HTTP do
         max_buffer_bytes: state.max_stream_buffer_bytes,
         dns_timeout_ms: state.dns_timeout_ms,
         dns_resolver: state.dns_resolver,
+        transport_supervisor: state.transport_supervisor,
+        submission_admission: state.submission_admission,
+        cleanup_permission: state.cleanup_permission,
         allowed_private_hosts: state.allowed_private_hosts
       ]
 
-      case SSEClient.start_link(opts) do
+      case start_sse_client(state.transport_supervisor, opts) do
         {:ok, sse_pid} ->
           # Return immediately, connection happens asynchronously
           {:ok, sse_pid}
@@ -1975,6 +2352,13 @@ defmodule ExMCP.Transport.HTTP do
           {:error, reason}
       end
     end
+  end
+
+  defp start_sse_client(nil, opts), do: SSEClient.start_link(opts)
+
+  defp start_sse_client(supervisor, opts) do
+    child = Supervisor.child_spec({SSEClient, opts}, restart: :temporary, shutdown: :brutal_kill)
+    DynamicSupervisor.start_child(supervisor, child)
   end
 
   defp build_url(%__MODULE__{base_url: base_url, endpoint: endpoint}, path) do
@@ -2002,6 +2386,9 @@ defmodule ExMCP.Transport.HTTP do
     [
       dns_timeout_ms: state.dns_timeout_ms,
       dns_resolver: state.dns_resolver,
+      transport_supervisor: state.transport_supervisor,
+      submission_admission: state.submission_admission,
+      cleanup_permission: state.cleanup_permission,
       allowed_private_hosts: state.allowed_private_hosts
     ]
   end

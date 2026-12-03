@@ -124,6 +124,13 @@ defmodule ExMCP.MessageProcessorTest do
         :unblock -> {:ok, [], nil, state}
       end
     end
+
+    @impl true
+    def handle_call_tool(_name, _arguments, state) do
+      receive do
+        :unblock -> {:ok, %{content: []}, state}
+      end
+    end
   end
 
   defmodule ErrorReturningHandlerServer do
@@ -133,6 +140,9 @@ defmodule ExMCP.MessageProcessorTest do
     def handle_list_tools(_cursor, state) do
       {:error, %{secret: "s3cr3t-detail"}, state}
     end
+
+    @impl true
+    def handle_call_tool(_name, arguments, state), do: {:error, arguments, state}
   end
 
   defmodule ToolErrorHandlerServer do
@@ -462,6 +472,68 @@ defmodule ExMCP.MessageProcessorTest do
 
   describe "process/2 handler fault tolerance" do
     @describetag capture_log: true
+
+    test "tool timeouts and returned errors redact request arguments from logs" do
+      secret = "private-tool-password-sentinel"
+
+      for {handler, failure} <- [
+            {BlockingHandlerServer, "timeout"},
+            {ErrorReturningHandlerServer, "error"}
+          ] do
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            conn =
+              %{
+                "jsonrpc" => "2.0",
+                "id" => 100,
+                "method" => "tools/call",
+                "params" => %{
+                  "name" => "private_operation",
+                  "arguments" => %{"failure" => failure, "secret" => secret}
+                }
+              }
+              |> MessageProcessor.new(transport: :http)
+              |> MessageProcessor.process(%{
+                handler: handler,
+                handler_opts: [test_pid: self(), private_state: secret],
+                handler_call_timeout: 20,
+                protocol_mode: :legacy_only
+              })
+
+            refute inspect(conn.response) =~ secret
+
+            if failure == "error" do
+              assert %{"result" => %{"isError" => true}} = conn.response
+            else
+              assert %{"error" => %{"code" => -32603}} = conn.response
+              assert_receive {:handler_started, handler_pid}
+              assert_handler_down(handler_pid)
+            end
+          end)
+
+        refute log =~ secret, "#{failure} exposed private tool data: #{log}"
+      end
+    end
+
+    test "returned list and custom-method errors log only safe summaries" do
+      for {method, handler} <- [
+            {"tools/list", ErrorReturningHandlerServer},
+            {"custom/fail", ProtocolHandlerServer}
+          ] do
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            conn =
+              101
+              |> protocol_request(method, %{})
+              |> MessageProcessor.new()
+              |> MessageProcessor.process(%{handler: handler})
+
+            assert %{"error" => %{"code" => -32603}} = conn.response
+          end)
+
+        refute log =~ "s3cr3t-detail"
+      end
+    end
 
     test "handler crash returns -32603 and does not kill the request process" do
       Process.flag(:trap_exit, true)

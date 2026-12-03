@@ -19,15 +19,36 @@ defmodule ExMCP.Transport.HTTP.BoundedClient do
       when method in [:get, :post, :put, :patch, :delete] and is_binary(url) and
              is_binary(content_type) and is_binary(body) do
     # The deadline is applied before each step that can wait (DNS, connect)
-    # with what is left of it at that point, and checked once more before a
-    # byte is written.
+    # with what is left of it at that point, checked once more before a byte
+    # is written, and checked again after submit admission, immediately before
+    # sending: admission itself can wait, so the pre-connect check alone does
+    # not bound the actual send.
     with {:ok, opts} <- apply_deadline(opts),
          {:ok, uri, address} <- TargetPolicy.resolve(url, opts),
          :ok <- request_within_limit(body, opts),
          {:ok, opts} <- apply_deadline(opts),
          {:ok, conn} <- connect(uri, address, opts),
          {:ok, conn} <- before_send(conn, opts) do
-      do_request(conn, method, uri, headers, content_type, body, opts)
+      case ExMCP.Transport.HTTP.admit(
+             Keyword.get(opts, :submission_admission),
+             method,
+             :submit,
+             Keyword.get(opts, :cleanup_permission)
+           ) do
+        :ok ->
+          with {:ok, opts} <- apply_deadline(opts),
+               {:ok, conn} <- before_send(conn, opts) do
+            do_request(conn, method, uri, headers, content_type, body, opts)
+          else
+            {:error, _reason} = error ->
+              _ = Mint.HTTP1.close(conn)
+              error
+          end
+
+        {:error, _} = error ->
+          _ = Mint.HTTP1.close(conn)
+          error
+      end
     end
   rescue
     exception -> {:error, {:http_client_error, exception.__struct__}}

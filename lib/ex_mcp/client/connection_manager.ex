@@ -9,10 +9,11 @@ defmodule ExMCP.Client.ConnectionManager do
   require Logger
   # alias ExMCP.TransportManager  # Not using full manager for now
   alias ExMCP.Client.{Deadline, EraCache, EraProbe}
-  alias ExMCP.Internal.{Protocol, VersionInfo, VersionRegistry}
+  alias ExMCP.Internal.{LogSummary, Protocol, VersionInfo, VersionRegistry}
   alias ExMCP.Reliability.Retry
   alias ExMCP.Transport.{HTTP, Local, ReliabilityWrapper, Stdio, Test}
   alias ExMCP.Transport.HTTP.LegacySSE
+  alias ExMCP.Transport.StreamMessage
 
   @default_handshake_timeout 10_000
 
@@ -740,7 +741,21 @@ defmodule ExMCP.Client.ConnectionManager do
   It continuously receives messages from the transport and forwards them to the parent process.
   """
   def receive_loop(parent, transport_mod, transport_state) do
-    case transport_mod.receive_message(transport_state) do
+    case receive_transport_message(transport_mod, transport_state) do
+      {:ok, %StreamMessage{} = message, new_state} ->
+        :telemetry.execute(
+          [:ex_mcp, :client, :receiver, :message],
+          %{},
+          %{}
+        )
+
+        send(
+          parent,
+          {:transport_message, message.payload, message.response_bytes}
+        )
+
+        receive_loop(parent, transport_mod, new_state)
+
       {:ok, message, new_state} ->
         :telemetry.execute(
           [:ex_mcp, :client, :receiver, :message],
@@ -777,11 +792,26 @@ defmodule ExMCP.Client.ConnectionManager do
         :ok
 
       {:error, reason} ->
-        Logger.error("Transport error in receive loop: #{inspect(reason)}")
+        Logger.error("Transport error in receive loop: #{LogSummary.describe(reason)}")
         send(parent, {:transport_closed, reason})
         :ok
     end
   end
+
+  # The HTTP and legacy SSE receivers need the original GET event bytes for
+  # response budgets, which the upstream plain-map receive_message/1 does not
+  # carry. HTTP.receive_stream_message/1, LegacySSE.receive_stream_message/1 and
+  # ReliabilityWrapper.receive_stream_message/1 are those size-carrying paths
+  # (the wrapper delegates to its wrapped transport, falling back to plain
+  # receive for transports without one such as stdio); every other transport
+  # keeps its own receive_message/1 contract.
+  defp receive_transport_message(HTTP, state), do: HTTP.receive_stream_message(state)
+  defp receive_transport_message(LegacySSE, state), do: LegacySSE.receive_stream_message(state)
+
+  defp receive_transport_message(ReliabilityWrapper, state),
+    do: ReliabilityWrapper.receive_stream_message(state)
+
+  defp receive_transport_message(transport_mod, state), do: transport_mod.receive_message(state)
 
   # Private Functions
 
@@ -1202,6 +1232,9 @@ defmodule ExMCP.Client.ConnectionManager do
       end
 
     case result do
+      {:ok, %StreamMessage{payload: message}, new_state} ->
+        {:ok, message, new_state}
+
       {:ok, message, new_state} ->
         {:ok, message, new_state}
 
@@ -1217,12 +1250,24 @@ defmodule ExMCP.Client.ConnectionManager do
   end
 
   defp receive_handshake_via_task(transport_mod, transport_state, timeout) do
-    task = Task.async(fn -> transport_mod.receive_message(transport_state) end)
+    started =
+      if transport_mod == HTTP and is_pid(transport_state.transport_supervisor) do
+        HTTP.start_owned_task(
+          transport_state.transport_supervisor,
+          fn -> transport_mod.receive_message(transport_state) end,
+          timeout
+        )
+      else
+        {:ok, Task.async(fn -> transport_mod.receive_message(transport_state) end)}
+      end
 
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, reason} -> {:error, {:handshake_receive_failed, reason}}
-      nil -> {:error, :handshake_timeout}
+    with {:ok, task} <- started do
+      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, {:shutdown, :owned_task_timeout}} -> {:error, :handshake_timeout}
+        {:exit, reason} -> {:error, {:handshake_receive_failed, reason}}
+        nil -> {:error, :handshake_timeout}
+      end
     end
   end
 
@@ -1232,7 +1277,7 @@ defmodule ExMCP.Client.ConnectionManager do
         {:ok, result, transport_state}
 
       {:error, error_details, _id} ->
-        Logger.debug("Handshake error details: #{inspect(error_details)}")
+        Logger.debug("Handshake error details: #{LogSummary.describe(error_details)}")
 
         # Extract error code for cleaner error reporting
         error_code = error_details["code"]
@@ -1276,6 +1321,35 @@ defmodule ExMCP.Client.ConnectionManager do
       # HTTP non-SSE: no receiver needed (responses come from send_message)
       transport_mod == ExMCP.Transport.HTTP and not transport_state.use_sse ->
         {:ok, nil}
+
+      transport_mod == ExMCP.Transport.HTTP and is_pid(transport_state.transport_supervisor) ->
+        child =
+          Supervisor.child_spec(
+            {Task,
+             fn ->
+               receive do
+                 {:ex_mcp_receive, ^parent} ->
+                   receive_loop(parent, transport_mod, transport_state)
+               end
+             end},
+            restart: :temporary,
+            shutdown: :brutal_kill
+          )
+
+        with {:ok, pid} <-
+               DynamicSupervisor.start_child(transport_state.transport_supervisor, child) do
+          reference = Process.monitor(pid)
+          send(pid, {:ex_mcp_receive, parent})
+
+          :telemetry.execute(
+            [:ex_mcp, :client, :receiver, :started],
+            %{},
+            %{mode: :pull}
+          )
+
+          {:ok,
+           %Task{pid: pid, ref: reference, owner: parent, mfa: {__MODULE__, :receive_loop, 3}}}
+        end
 
       # Push mode: subscribe instead of polling
       ExMCP.Transport.supports_push?(transport_mod) ->

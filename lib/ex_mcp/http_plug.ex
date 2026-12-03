@@ -179,6 +179,7 @@ defmodule ExMCP.HttpPlug do
       server_info: Keyword.get(opts, :server_info, %{name: "ex_mcp_server", version: "1.0.0"}),
       server_capabilities: Keyword.get(opts, :server_capabilities),
       protocol_mode: Keyword.get(opts, :protocol_mode),
+      strict_session_version: Keyword.get(opts, :strict_session_version, false),
       instructions: Keyword.get(opts, :instructions),
       request_state: Keyword.get(opts, :request_state),
       endpoint: Keyword.get(opts, :path, "/mcp"),
@@ -310,6 +311,13 @@ defmodule ExMCP.HttpPlug do
   """
   @impl Plug
   def call(conn, opts) do
+    conn =
+      put_private(
+        conn,
+        :ex_mcp_strict_session_version,
+        Map.get(opts, :strict_session_version, false)
+      )
+
     conn =
       if request_host_allowed?(conn, opts) do
         dispatch(conn, opts)
@@ -1055,7 +1063,10 @@ defmodule ExMCP.HttpPlug do
     {:ok, Map.put(opts, :handler_opts, resolved)}
   rescue
     exception ->
-      Logger.error("Failed to resolve MCP handler_opts: #{Exception.message(exception)}")
+      Logger.error("Failed to resolve MCP handler_opts",
+        reason_shape: LogSummary.describe(exception)
+      )
+
       {:error, :handler_opts_failed}
   end
 
@@ -1093,7 +1104,10 @@ defmodule ExMCP.HttpPlug do
     end
   rescue
     exception ->
-      Logger.error("Failed to resolve MRTR identity: #{Exception.message(exception)}")
+      Logger.error("Failed to resolve MRTR identity",
+        reason_shape: LogSummary.describe(exception)
+      )
+
       {:error, :invalid_mrtr_identity}
   end
 
@@ -2706,9 +2720,23 @@ defmodule ExMCP.HttpPlug do
   end
 
   defp validate_legacy_protocol_version(conn, _request, session_manager, session_id) do
-    expected_version =
-      session_protocol_version(session_manager, session_id) || VersionRegistry.latest_version()
+    case session_protocol_version(session_manager, session_id) do
+      :session_not_found ->
+        with {:ok, _conn} <-
+               validate_legacy_version_header(conn, nil, VersionRegistry.latest_version()) do
+          {:error, :session_not_found}
+        end
 
+      version ->
+        validate_legacy_version_header(
+          conn,
+          session_id,
+          version || VersionRegistry.latest_version()
+        )
+    end
+  end
+
+  defp validate_legacy_version_header(conn, session_id, expected_version) do
     case get_req_header(conn, "mcp-protocol-version") do
       [version] when is_binary(version) ->
         cond do
@@ -2757,7 +2785,8 @@ defmodule ExMCP.HttpPlug do
   defp compatible_legacy_http_header?(conn, version, expected) do
     VersionRegistry.supported?(version) and
       (version == expected or
-         (not Map.has_key?(conn.private, :ex_mcp_legacy_http_sse_session) and
+         (not conn.private[:ex_mcp_strict_session_version] and
+            not Map.has_key?(conn.private, :ex_mcp_legacy_http_sse_session) and
             version in @streamable_http_legacy_family and
             expected in @streamable_http_legacy_family))
   end
@@ -2781,11 +2810,11 @@ defmodule ExMCP.HttpPlug do
           Map.get(session, :protocol_version) || Map.get(session, "protocol_version")
 
         _missing ->
-          nil
+          :session_not_found
       end
     end
   catch
-    :exit, _reason -> nil
+    :exit, _reason -> :session_not_found
   end
 
   defp session_protocol_version(_session_manager, _session_id), do: nil

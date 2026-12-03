@@ -13,29 +13,37 @@ defmodule ExMCP.Internal.DNSResolver do
     end
   end
 
-  defp resolve_hostname(host, timeout_ms) do
-    task =
-      Task.async(fn ->
-        hostname = String.to_charlist(host)
+  @doc false
+  def resolve_direct(host) do
+    hostname = String.to_charlist(host)
 
+    case :inet.parse_address(hostname) do
+      {:ok, address} ->
+        {:ok, [address]}
+
+      {:error, :einval} ->
         addresses =
           [:inet, :inet6]
           |> Enum.flat_map(fn family ->
             case :inet.getaddrs(hostname, family) do
               {:ok, found} -> found
-              {:error, _reason} -> []
+              {:error, _} -> []
             end
           end)
           |> Enum.uniq()
 
         if addresses == [], do: {:error, :dns_failed}, else: {:ok, addresses}
-      end)
+    end
+  end
+
+  defp resolve_hostname(host, timeout_ms) do
+    task = Task.async(fn -> resolve_direct(host) end)
 
     case Task.yield(task, timeout_ms) do
       {:ok, result} ->
         result
 
-      {:exit, _reason} ->
+      {:exit, _} ->
         {:error, :dns_failed}
 
       nil ->

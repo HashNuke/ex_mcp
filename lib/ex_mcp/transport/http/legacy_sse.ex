@@ -39,6 +39,7 @@ defmodule ExMCP.Transport.HTTP.LegacySSE do
   alias ExMCP.Transport.HTTP
   alias ExMCP.Transport.HTTP.{BoundedClient, TargetPolicy}
   alias ExMCP.Transport.SSEClient
+  alias ExMCP.Transport.StreamMessage
 
   defstruct [
     :base_url,
@@ -209,10 +210,22 @@ defmodule ExMCP.Transport.HTTP.LegacySSE do
   end
 
   @impl true
-  def receive_message(%__MODULE__{} = state), do: receive_message(state, :infinity)
+  def receive_message(%__MODULE__{} = state) do
+    case receive_stream_message(state) do
+      {:ok, %StreamMessage{payload: payload}, new_state} -> {:ok, payload, new_state}
+      other -> other
+    end
+  end
 
   @doc false
-  def receive_message(%__MODULE__{sse_pid: sse_pid} = state, timeout) when is_pid(sse_pid) do
+  # Size-carrying receive path for the ConnectionManager receiver. The public
+  # receive_message/1 above keeps the upstream plain-map contract; the receiver
+  # needs the original SSE event bytes for response budgets.
+  def receive_stream_message(%__MODULE__{} = state),
+    do: receive_stream_message(state, :infinity)
+
+  def receive_stream_message(%__MODULE__{sse_pid: sse_pid} = state, timeout)
+      when is_pid(sse_pid) do
     send(sse_pid, {:change_parent, self()})
 
     deadline =
@@ -222,6 +235,14 @@ defmodule ExMCP.Transport.HTTP.LegacySSE do
       end
 
     do_receive(state, deadline)
+  end
+
+  @doc false
+  def receive_message(%__MODULE__{} = state, timeout) do
+    case receive_stream_message(state, timeout) do
+      {:ok, %StreamMessage{payload: payload}, new_state} -> {:ok, payload, new_state}
+      other -> other
+    end
   end
 
   @impl true
@@ -381,7 +402,8 @@ defmodule ExMCP.Transport.HTTP.LegacySSE do
         do_receive(state, deadline)
 
       {:ok, message} ->
-        {:ok, message, state}
+        stream_message = %StreamMessage{payload: message, response_bytes: byte_size(data)}
+        {:ok, stream_message, state}
 
       {:error, reason} ->
         {:error, {:json_decode_error, reason}}

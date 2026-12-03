@@ -226,8 +226,9 @@ defmodule ExMCP.Server.DSLTest do
             refute inspect(result) =~ "#PID"
           end)
 
-        # Unsafe reasons stay available to operators in the server log.
-        if kind == "internal", do: assert(log =~ "secret.db")
+        refute log =~ "secret.db"
+        refute log =~ "s3cr3t"
+        if kind == "internal", do: assert(log =~ "tuple(size=3)")
       end
     end
 

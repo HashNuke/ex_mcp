@@ -37,6 +37,7 @@ defmodule ExMCP.Client do
   alias ExMCP.Protocol.ErrorCodes
 
   use GenServer
+
   require Logger
 
   alias ExMCP.Client.{
@@ -46,11 +47,11 @@ defmodule ExMCP.Client do
     MRTR,
     NotificationListener,
     RequestHandler,
+    ResponseBudget,
     Subscription
   }
 
   alias ExMCP.Client.NotificationListener.Worker
-
   alias ExMCP.Client.Operations.{Prompts, Resources, Tasks, Tools}
 
   alias ExMCP.Internal.{
@@ -84,6 +85,7 @@ defmodule ExMCP.Client do
     :pending_requests,
     :pending_batches,
     :cancelled_requests,
+    :response_budgets,
     :receiver_task,
     :health_check_ref,
     :health_check_interval,
@@ -1023,6 +1025,10 @@ defmodule ExMCP.Client do
     GenServer.call(client, :disconnect, 10_000)
   end
 
+  @doc false
+  def disconnect(client, permission, timeout),
+    do: GenServer.call(client, {:disconnect, permission}, timeout)
+
   @doc """
   Stops the client.
   """
@@ -1109,18 +1115,36 @@ defmodule ExMCP.Client do
   @impl GenServer
   def init(opts) do
     # Set up process
-    Process.flag(:trap_exit, true)
+    supervised_http? =
+      Keyword.get(opts, :defer_connection, false) and
+        Keyword.get(opts, :transport) == :http and
+        Keyword.get(opts, :protocol_mode) == :legacy_only and
+        not is_nil(Keyword.get(opts, :transport_supervisor))
+
+    Process.flag(:trap_exit, not supervised_http?)
     Process.put({__MODULE__, :client}, true)
 
     # Build initial state from options
     state = build_initial_state(opts)
 
     # Check if we should skip connection (for testing)
-    if Keyword.get(opts, :_skip_connect, false) do
-      {:ok, %{state | connection_status: :disconnected}}
-    else
-      # Start connection process
-      establish_connection(state, opts)
+    cond do
+      Keyword.get(opts, :_skip_connect, false) ->
+        {:ok, %{state | connection_status: :disconnected}}
+
+      Keyword.get(opts, :defer_connection, false) ->
+        {:ok, state, {:continue, :connect}}
+
+      true ->
+        establish_connection(state, opts)
+    end
+  end
+
+  @impl GenServer
+  def handle_continue(:connect, state) do
+    case establish_connection(state, state.transport_opts) do
+      {:ok, connected} -> {:noreply, connected}
+      {:stop, reason} -> {:stop, reason, state}
     end
   end
 
@@ -1132,6 +1156,7 @@ defmodule ExMCP.Client do
       progress_requests: %{},
       pending_batches: %{},
       cancelled_requests: MapSet.new(),
+      response_budgets: ResponseBudget.new(),
       health_check_interval: Keyword.get(opts, :health_check_interval, 30_000),
       health_check_id: nil,
       connection_status: :connecting,
@@ -1207,7 +1232,7 @@ defmodule ExMCP.Client do
 
   # Handle connection errors with proper normalization
   defp handle_connection_error(reason) do
-    Logger.error("Failed to initialize MCP client: #{inspect(reason)}")
+    Logger.error("Failed to initialize MCP client: #{LogSummary.describe(reason)}")
     {:stop, normalize_connection_error(reason)}
   end
 
@@ -1422,6 +1447,26 @@ defmodule ExMCP.Client do
     RequestHandler.handle_batch_request(requests, from, state)
   end
 
+  def handle_call(
+        {:disconnect, permission},
+        from,
+        %{transport_state: %HTTP{} = transport} = state
+      ) do
+    case HTTP.admit(transport.submission_admission, :delete, :prepare, permission) do
+      :ok ->
+        handle_call(:disconnect, from, %{
+          state
+          | transport_state: %{transport | cleanup_permission: permission}
+        })
+
+      {:error, :session_retired} ->
+        {:reply, :ok, state}
+    end
+  end
+
+  def handle_call({:disconnect, _permission}, _from, %{transport_state: nil} = state),
+    do: {:reply, :ok, state}
+
   def handle_call(:disconnect, _from, state) do
     :telemetry.execute(
       [:ex_mcp, :client, :disconnected],
@@ -1508,6 +1553,7 @@ defmodule ExMCP.Client do
         progress_requests: %{},
         pending_batches: %{},
         cancelled_requests: MapSet.new(),
+        response_budgets: ResponseBudget.new(),
         receiver_task: nil,
         health_check_ref: nil,
         health_check_id: nil,
@@ -1583,11 +1629,13 @@ defmodule ExMCP.Client do
       {from, :single, _method} ->
         # Reply with cancelled error and remove from pending
         GenServer.reply(from, {:error, :cancelled})
+
         {:reply, :ok, RequestHandler.drop_pending_request(updated_state, request_id)}
 
       {from, :single} ->
         # Reply with cancelled error and remove from pending
         GenServer.reply(from, {:error, :cancelled})
+
         {:reply, :ok, RequestHandler.drop_pending_request(updated_state, request_id)}
 
       _ ->
@@ -1624,6 +1672,24 @@ defmodule ExMCP.Client do
   end
 
   @impl GenServer
+  def handle_info({:transport_message, message, response_bytes}, state)
+      when is_integer(response_bytes) and response_bytes >= 0 do
+    case consume_response_budget(state, message, response_bytes) do
+      {:ok, state} ->
+        {:noreply, state} = RequestHandler.parse_transport_message(message, state)
+
+        {:noreply,
+         %{
+           state
+           | response_budgets:
+               ResponseBudget.prune(state.response_budgets, state.pending_requests)
+         }}
+
+      {:error, state} ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:transport_message, message}, state) do
     RequestHandler.parse_transport_message(message, state)
   end
@@ -1631,10 +1697,49 @@ defmodule ExMCP.Client do
   # A notification or request on a legacy POST's event stream (see
   # ExMCP.Transport.HTTP.PostStream). Acknowledged on receipt, so a slow
   # handler doesn't hold up the stream, and at most one more message from it
-  # waits here meanwhile.
+  # waits here meanwhile. Each delivered event is charged to the task-owned
+  # request before dispatch; retained final responses stay in the POST body
+  # and are charged once via async_post_result, so they are skipped here.
+  # Overflow fails the owning request and still acks to unblock the stream.
   def handle_info({:http_post_stream_message, task, ref, message}, state) do
-    send(task, {:http_post_stream_ack, ref})
-    RequestHandler.parse_transport_message(message, state)
+    case post_stream_request_id(state, task) do
+      :unknown ->
+        send(task, {:http_post_stream_ack, ref})
+        {:noreply, state}
+
+      {:found, nil} ->
+        send(task, {:http_post_stream_ack, ref})
+        RequestHandler.parse_transport_message(message, state)
+
+      {:found, request_id} ->
+        if post_stream_final_response?(message) do
+          # Retained in the POST body and charged once via async_post_result;
+          # the stream copy is only acked so the transport can continue.
+          send(task, {:http_post_stream_ack, ref})
+          {:noreply, state}
+        else
+          bytes = if is_binary(message), do: byte_size(message), else: 0
+
+          case ExMCP.Client.ResponseBudget.consume_request(
+                 state.response_budgets,
+                 request_id,
+                 bytes
+               ) do
+            {:ok, budgets} ->
+              send(task, {:http_post_stream_ack, ref})
+
+              RequestHandler.parse_transport_message(
+                message,
+                %{state | response_budgets: budgets}
+              )
+
+            {:error, _exceeded, budgets} ->
+              state = %{state | response_budgets: budgets}
+              send(task, {:http_post_stream_ack, ref})
+              {:noreply, fail_post_stream_overflow(state, request_id)}
+          end
+        end
+    end
   end
 
   def handle_info(
@@ -1770,6 +1875,18 @@ defmodule ExMCP.Client do
   def handle_info({:ex_mcp_subscription_closed, _subscription, _reason}, state),
     do: {:noreply, state}
 
+  def handle_info(
+        {:DOWN, reference, :process, pid, reason},
+        %{receiver_task: %Task{ref: reference, pid: pid}} = state
+      ) do
+    # Same semantics as the linked EXIT below: the receiver died without
+    # reporting a closure, so the transport may still hold its connection
+    # (or server) and is closed before the client moves on.
+    Logger.error("Receiver task died: #{LogSummary.describe(reason)}")
+    state = abandon_transport(state)
+    {:noreply, handle_transport_down({:receiver_task_died, reason}, state)}
+  end
+
   # Async POST result — the HTTP transport spawns a monitored task for POST
   # requests in SSE mode to avoid blocking the GenServer during bidirectional
   # flows. `meta` carries the request id the task served plus the durable
@@ -1787,7 +1904,10 @@ defmodule ExMCP.Client do
         |> merge_async_transport_state(meta)
         |> untrack_async_post_task(meta)
 
-      handle_async_post_result(result, meta, state)
+      case consume_async_post_budget(state, meta) do
+        {:ok, state} -> handle_async_post_result(result, meta, state)
+        {:error, state} -> {:noreply, state}
+      end
     end
   end
 
@@ -1854,6 +1974,23 @@ defmodule ExMCP.Client do
       when is_pid(task) and is_reference(ref) do
     send(task, {:http_post_auth_result, ref, {:error, :stream_retired}})
     {:noreply, state}
+  end
+
+  # Vxpipe: async POST task registration via transport_ref (ID correlation).
+  # Handshaking ensures the client records the monitor before the task can
+  # deliver a result or exit, avoiding races. Retired transports kill the task.
+  def handle_info({:async_post_task, transport_ref, pid, request_id}, state) when is_pid(pid) do
+    case state.transport_state do
+      %HTTP{transport_ref: ^transport_ref} when state.manual_disconnect != true ->
+        reference = Process.monitor(pid)
+        tasks = Map.put(state.async_post_tasks, reference, {pid, request_id})
+        send(pid, {:ex_mcp_post, self(), reference})
+        {:noreply, %{state | async_post_tasks: tasks}}
+
+      _retired ->
+        Process.exit(pid, :kill)
+        {:noreply, state}
+    end
   end
 
   def handle_info(
@@ -1934,7 +2071,7 @@ defmodule ExMCP.Client do
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{async_post_tasks: tasks} = state)
       when is_map(tasks) and is_map_key(tasks, ref) do
     {entry, remaining} = Map.pop(tasks, ref)
-    request_id = async_task_request_id(entry)
+    request_id = async_post_request_id(entry)
     state = %{state | async_post_tasks: remaining}
 
     cond do
@@ -1945,7 +2082,7 @@ defmodule ExMCP.Client do
         {:noreply, state}
 
       true ->
-        Logger.error("Async POST task exited: #{inspect(reason)}")
+        Logger.error("Async POST task exited: #{LogSummary.describe(reason)}")
         {:noreply, fail_async_post_request(state, request_id, reason)}
     end
   end
@@ -1991,7 +2128,7 @@ defmodule ExMCP.Client do
 
   # Push model: transport error
   def handle_info({:transport_error, reason}, state) do
-    Logger.warning("Transport error (push): #{inspect(reason)}")
+    Logger.warning("Transport error (push): #{LogSummary.describe(reason)}")
     {:noreply, state}
   end
 
@@ -2007,11 +2144,13 @@ defmodule ExMCP.Client do
       {from, :single, _method} ->
         GenServer.reply(from, {:error, :timeout})
         state = RequestHandler.drop_pending_request(state, request_id)
+
         {:noreply, cancel_timed_out(request_id, state)}
 
       {from, :single} ->
         GenServer.reply(from, {:error, :timeout})
         state = RequestHandler.drop_pending_request(state, request_id)
+
         {:noreply, cancel_timed_out(request_id, state)}
 
       _ ->
@@ -2036,7 +2175,7 @@ defmodule ExMCP.Client do
   # still up: close that before moving on.
   def handle_info({:EXIT, pid, reason}, %{receiver_task: %Task{pid: task_pid}} = state)
       when pid == task_pid do
-    Logger.error("Receiver task died: #{inspect(reason)}")
+    Logger.error("Receiver task died: #{LogSummary.describe(reason)}")
     state = abandon_transport(state)
     {:noreply, handle_transport_down({:receiver_task_died, reason}, state)}
   end
@@ -2086,7 +2225,7 @@ defmodule ExMCP.Client do
     do: {:noreply, expire_matching_session(reason, session_key, state)}
 
   def handle_info({:transport_closed, reason}, state) do
-    Logger.error("Transport closed: #{inspect(reason)}")
+    Logger.error("Transport closed: #{LogSummary.describe(reason)}")
     {:noreply, handle_transport_down(reason, state)}
   end
 
@@ -2177,6 +2316,56 @@ defmodule ExMCP.Client do
        do: %{state | transport_state: HTTP.cache_tool_list(transport, kind, data)}
 
   defp cache_tool_list(state, _kind, _data), do: state
+
+  defp consume_response_budget(state, message, response_bytes) do
+    case ResponseBudget.consume(state.response_budgets, message, response_bytes) do
+      {:ok, response_budgets} ->
+        {:ok, %{state | response_budgets: response_budgets}}
+
+      {:error, :uncorrelated, response_budgets} ->
+        state = %{state | response_budgets: response_budgets}
+        {:error, handle_transport_down(:uncorrelated_stream_limit_exceeded, state)}
+
+      {:error, request_ids, response_budgets} when is_list(request_ids) ->
+        state = %{state | response_budgets: response_budgets}
+        {:ok, Enum.reduce(request_ids, state, &fail_oversized_response/2)}
+    end
+  end
+
+  defp consume_async_post_budget(state, meta) do
+    request_id = Map.get(meta, :request_id)
+    response_bytes = Map.get(meta, :response_bytes, 0)
+
+    case ResponseBudget.consume_request(state.response_budgets, request_id, response_bytes) do
+      {:ok, response_budgets} ->
+        {:ok, %{state | response_budgets: response_budgets}}
+
+      {:error, request_ids, response_budgets} ->
+        state = %{state | response_budgets: response_budgets}
+        {:error, Enum.reduce(request_ids, state, &fail_oversized_response/2)}
+    end
+  end
+
+  defp fail_oversized_response(request_id, state) do
+    error = %Error.TransportError{
+      transport: :http,
+      reason: :response_too_large,
+      details: %{delivery: :ambiguous}
+    }
+
+    case Map.get(state.pending_requests, request_id) do
+      {from, :single, _method} ->
+        GenServer.reply(from, {:error, error})
+        RequestHandler.drop_pending_request(state, request_id)
+
+      {from, :single} ->
+        GenServer.reply(from, {:error, error})
+        RequestHandler.drop_pending_request(state, request_id)
+
+      _not_pending ->
+        RequestHandler.drop_pending_request(state, request_id)
+    end
+  end
 
   # Merge the durable transport-state changes computed by an async POST task
   # (session id rotation, OAuth token/auth state, SSE retry metadata) into the
@@ -2307,6 +2496,51 @@ defmodule ExMCP.Client do
     end)
   end
 
+  defp post_stream_request_id(state, task) when is_pid(task) do
+    Enum.find_value(state.async_post_tasks || %{}, nil, fn
+      {_ref, {pid, request_id}} when pid == task -> {:found, request_id}
+      _other -> nil
+    end) || :unknown
+  end
+
+  defp post_stream_request_id(_state, _task), do: :unknown
+
+  defp post_stream_final_response?(message) when is_binary(message) do
+    case Jason.decode(message) do
+      {:ok, decoded} when is_map(decoded) ->
+        not Map.has_key?(decoded, "method") and
+          (Map.has_key?(decoded, "result") or Map.has_key?(decoded, "error"))
+
+      _other ->
+        false
+    end
+  end
+
+  defp post_stream_final_response?(_message), do: false
+
+  defp fail_post_stream_overflow(state, nil), do: state
+
+  defp fail_post_stream_overflow(state, request_id) do
+    error = %Error.TransportError{
+      transport: :http,
+      reason: :response_too_large,
+      details: %{delivery: :ambiguous}
+    }
+
+    case Map.get(state.pending_requests || %{}, request_id) do
+      {from, :single, _method} ->
+        GenServer.reply(from, {:error, error})
+        RequestHandler.drop_pending_request(state, request_id)
+
+      {from, :single} ->
+        GenServer.reply(from, {:error, error})
+        RequestHandler.drop_pending_request(state, request_id)
+
+      _not_pending ->
+        RequestHandler.drop_pending_request(state, request_id)
+    end
+  end
+
   defp request_alive?(state, id) do
     Map.has_key?(state.pending_requests, id) or Map.get(state, :health_check_id) == id
   end
@@ -2401,6 +2635,10 @@ defmodule ExMCP.Client do
     end
   end
 
+  # Vxpipe ID correlation: consolidate duplicate helper by delegating to the
+  # upstream task helper so both names stay available.
+  defp async_post_request_id(entry), do: async_task_request_id(entry)
+
   # A POST that failed at or after its caller's deadline is the caller's
   # timeout, answered as a synchronous send was, and is cancelled on the
   # server: the client's own timeout timer finds nothing left to cancel.
@@ -2414,11 +2652,13 @@ defmodule ExMCP.Client do
       {from, :single, _method} ->
         GenServer.reply(from, {:error, error})
         state = RequestHandler.drop_pending_request(state, request_id)
+
         if timed_out?, do: cancel_timed_out(request_id, state), else: state
 
       {from, :single} ->
         GenServer.reply(from, {:error, error})
         state = RequestHandler.drop_pending_request(state, request_id)
+
         if timed_out?, do: cancel_timed_out(request_id, state), else: state
 
       _ ->
@@ -2435,7 +2675,7 @@ defmodule ExMCP.Client do
   defp handle_transport_link_exit(_from, :normal, state), do: {:noreply, state}
 
   defp handle_transport_link_exit(_from, reason, state) do
-    Logger.error("Transport forwarder died: #{inspect(reason)}")
+    Logger.error("Transport forwarder died: #{LogSummary.describe(reason)}")
     state = abandon_transport(state)
     {:noreply, handle_transport_down({:transport_forwarder_died, reason}, state)}
   end
@@ -2559,6 +2799,7 @@ defmodule ExMCP.Client do
 
   defp handle_transport_down(reason, state) do
     state = retire_links(state)
+    if match?(%HTTP{}, state.transport_state), do: HTTP.stop_workers(state.transport_state)
 
     state =
       retire_callback_work(state, Error.connection_error("Transport closed: #{inspect(reason)}"))
@@ -2601,6 +2842,7 @@ defmodule ExMCP.Client do
         progress_requests: %{},
         pending_batches: %{},
         cancelled_requests: MapSet.new(),
+        response_budgets: ResponseBudget.new(),
         health_check_ref: nil,
         health_check_id: nil,
         async_post_tasks: %{},
@@ -2853,7 +3095,21 @@ defmodule ExMCP.Client do
   # credentials replaced (headers, tokens, secrets, the server's env), for
   # every log formatter, not only Elixir's Inspect.
   @impl GenServer
-  def format_status(status), do: Redaction.status(status, &redact_state/1)
+  def format_status(status) do
+    redacted = Redaction.status(status, &redact_state/1)
+
+    # `reason`, `message` and `log` travel with the redacted state in crash
+    # reports and `:sys.get_status/1` and may carry the same credentials, so
+    # they never pass through raw. The scrubbed `%__MODULE__{}` schema is
+    # preserved; only these siblings are replaced.
+    Enum.reduce([:reason, :message, :log], redacted, fn key, acc ->
+      case Map.fetch(acc, key) do
+        {:ok, nil} -> acc
+        {:ok, _value} -> Map.put(acc, key, Redaction.redacted())
+        :error -> acc
+      end
+    end)
+  end
 
   defp redact_state(%__MODULE__{} = state), do: Redaction.client(state)
   defp redact_state(state), do: state
@@ -3045,7 +3301,7 @@ defmodule ExMCP.Client do
 
       Logger.error(
         "Giving up on reconnection after #{state.reconnect_attempts} attempts: " <>
-          inspect(reason)
+          LogSummary.describe(reason)
       )
 
       close_notification_listeners(
@@ -3148,7 +3404,7 @@ defmodule ExMCP.Client do
         %{failed_state | health_check_id: nil}
 
       {:error, reason} ->
-        Logger.debug("MCP health check ping could not be sent: #{inspect(reason)}")
+        Logger.debug("MCP health check ping could not be sent: #{LogSummary.describe(reason)}")
         %{state | health_check_id: nil}
     end
   end

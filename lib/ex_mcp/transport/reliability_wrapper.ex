@@ -185,17 +185,25 @@ defmodule ExMCP.Transport.ReliabilityWrapper do
   end
 
   @impl true
-  def receive_message(%__MODULE__{} = state) do
-    if state.config.circuit_breaker_enabled do
-      if stdio_receive?(state) do
-        receive_in_owner(state, :infinity)
-      else
-        CircuitBreaker.call(state.circuit_breaker_pid, fn ->
-          execute_wrapped_operation(:receive_message, [state.wrapped_state], state)
-        end)
-      end
-    else
-      execute_wrapped_operation(:receive_message, [state.wrapped_state], state)
+  def receive_message(%__MODULE__{} = state), do: receive_wrapped(state, :receive_message)
+
+  @doc false
+  def receive_stream_message(%__MODULE__{} = state) do
+    operation =
+      if function_exported?(state.wrapped_module, :receive_stream_message, 1),
+        do: :receive_stream_message,
+        else: :receive_message
+
+    receive_wrapped(state, operation)
+  end
+
+  defp receive_wrapped(state, operation) do
+    read = fn -> execute_wrapped_operation(operation, [state.wrapped_state], state) end
+
+    cond do
+      not state.config.circuit_breaker_enabled -> read.()
+      stdio_receive?(state) -> receive_in_owner(state, :infinity)
+      true -> CircuitBreaker.call(state.circuit_breaker_pid, read)
     end
   end
 
